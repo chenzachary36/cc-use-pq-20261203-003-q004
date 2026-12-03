@@ -3,23 +3,31 @@ import { array, checkHash, date, digest, id, indexed, must, number, object, opti
 import { normalizeTopology } from '../policy/topology.js';
 import { review } from './review.js';
 
-const signals = ['delivered', 'blocked', 'no-response'];
+const signals = {
+  boundary: ['blocked', 'forwarded'],
+  terminal: ['delivered', 'no-response']
+};
 
 function observation(raw) {
-  object(raw, ['id', 'from', 'to', 'protocol', 'port', 'signal', 'observedAt'], ['device']);
+  object(raw, ['id', 'source', 'from', 'to', 'protocol', 'port', 'signal', 'observedAt'], ['device', 'rule']);
   date(raw.observedAt);
-  const signal = options(raw.signal, signals);
-  must((signal === 'blocked') === (raw.device !== undefined), 'incomplete_observation',
-    '只有确定记录到显式阻断时才填写观察节点');
+  const source = options(raw.source, Object.keys(signals));
+  const signal = options(raw.signal, signals[source]);
+  must((source === 'boundary') === (raw.device !== undefined), 'incomplete_observation',
+    '边界记录须填写观察设备，终端记录不填写设备');
+  must(raw.rule === undefined || source === 'boundary', 'incomplete_observation',
+    '只有边界记录可以指明判定规则');
   return {
     id: id(raw.id),
+    source,
     from: id(raw.from),
     to: id(raw.to),
     protocol: options(raw.protocol, ['tcp', 'udp']),
     port: number(raw.port, 1, 65535),
     signal,
     observedAt: raw.observedAt,
-    device: raw.device === undefined ? null : id(raw.device)
+    device: raw.device === undefined ? null : id(raw.device),
+    rule: raw.rule === undefined ? null : id(raw.rule)
   };
 }
 
@@ -47,12 +55,19 @@ function classify(record, predictions) {
     let agrees = false;
     if (record.signal === 'delivered') {
       agrees = expected === 'delivered' && item.outcome !== 'return_failed';
+    } else if (record.signal === 'blocked') {
+      const deny = item.forward.trace?.at(-1);
+      agrees = expected === 'blocked' && item.forward.at === record.device
+        && (record.rule === null || record.rule === deny?.rule);
     } else {
-      agrees = expected === 'blocked' && item.forward.at === record.device;
+      agrees = expected === 'delivered' && (item.forward.trace ?? []).some(hop =>
+        hop.device === record.device && hop.action === 'allow'
+        && (record.rule === null || hop.rule === record.rule));
     }
     relevant.push({ contract: item.contract, outcome: item.outcome, agrees, at: item.forward.at });
   }
-  return { status: relevant.every(entry => entry.agrees) ? 'confirmed' : 'drift', evidence: relevant };
+  if (!relevant.every(entry => entry.agrees)) return { status: 'drift', evidence: relevant };
+  return { status: record.signal === 'forwarded' ? 'partial' : 'confirmed', evidence: relevant };
 }
 
 function tuple(row) {

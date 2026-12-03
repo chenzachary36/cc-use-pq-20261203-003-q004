@@ -104,6 +104,14 @@ export function verifyHistory(db, maxEvents = 10000) {
         archived.add(event.plan);
         active = null;
         break;
+      case 'evidence-required':
+      case 'evidence-submitted':
+        break;
+      case 'evidence-held':
+        if (active !== event.plan || event.actual !== event.expected) {
+          issues.push({ sequence: row.sequence, code: 'evidence_hold_integrity' });
+        }
+        break;
       default:
         issues.push({ sequence: row.sequence, code: 'unknown_event' });
     }

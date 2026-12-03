@@ -25,15 +25,28 @@ CREATE TABLE events (
 ) STRICT;
 `;
 
+const evidenceSchema = `
+CREATE TABLE evidence_sets (
+  digest TEXT PRIMARY KEY,
+  snapshot TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  at TEXT NOT NULL,
+  document TEXT NOT NULL
+) STRICT;
+`;
+
 export function database(file) {
   const sql = new DatabaseSync(file);
   try {
     sql.exec('PRAGMA busy_timeout=4000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;');
     const version = sql.prepare('PRAGMA user_version').get().user_version;
-    must(version === 0 || version === 1, 'unsupported_database', '不支持的记录库版本');
+    must(version >= 0 && version <= 2, 'unsupported_database', '不支持的记录库版本');
     if (version === 0) {
-      sql.exec(schema);
-      sql.exec('PRAGMA user_version=1');
+      sql.exec(schema + evidenceSchema);
+      sql.exec('PRAGMA user_version=2');
+    } else if (version === 1) {
+      sql.exec(evidenceSchema);
+      sql.exec('PRAGMA user_version=2');
     }
     sql.exec('COMMIT');
   } catch (error) {
@@ -110,7 +123,7 @@ export function updatePlan(db, plan) {
 export function workspace(db) {
   const row = db.first('SELECT identity,state FROM workspace WHERE singleton=1');
   must(row, 'uninitialized', '请先登记基线和通信承诺');
-  return { identity: row.identity, ...JSON.parse(row.state) };
+  return { identity: row.identity, requirements: [], ...JSON.parse(row.state) };
 }
 
 export function patchWorkspace(db, instance, updates) {
@@ -122,4 +135,19 @@ export function snapshot(db, fingerprint) {
   const row = db.first('SELECT document FROM snapshots WHERE fingerprint=?', fingerprint);
   must(row, 'missing_snapshot', '对应拓扑快照已缺失');
   return JSON.parse(row.document);
+}
+
+export function insertEvidence(db, entry) {
+  db.execute('INSERT INTO evidence_sets VALUES (?,?,?,?,?)', entry.digest, entry.snapshot,
+    entry.actor, entry.at, JSON.stringify(entry.document));
+}
+
+export function fetchEvidence(db, key) {
+  const row = db.first('SELECT digest,snapshot,actor,at,document FROM evidence_sets WHERE digest=?', key);
+  return row ? { ...row, document: JSON.parse(row.document) } : null;
+}
+
+export function evidenceSets(db) {
+  return db.all('SELECT digest,snapshot,actor,at,document FROM evidence_sets ORDER BY at,digest')
+    .map(row => ({ ...row, document: JSON.parse(row.document) }));
 }

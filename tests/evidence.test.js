@@ -14,22 +14,23 @@ import { operators, promises, topologyModel, viableChange } from '../examples/sc
 const clock = '2026-12-03T01:00:00.000Z';
 const time = { from: '2026-12-03T00:00:00.000Z', until: '2026-12-03T02:00:00.000Z' };
 
-function item(id, from, to, signal, options = {}) {
-  return { id, from, to, port: 443, protocol: 'tcp', signal, observedAt: clock, ...options };
+function item(id, source, from, to, signal, options = {}) {
+  return { id, source, from, to, port: 443, protocol: 'tcp', signal, observedAt: clock, ...options };
 }
 
 test('没有响应不是隔离证据，只有正确边界确证的阻断才与预测一致', () => {
   const net = topologyModel();
   const input = { snapshot: digest(net), ...time, observations: [
-    item('actual', 'car-one', 'dispatch', 'delivered'),
-    item('timeout', 'booking', 'handover', 'no-response'),
-    item('diverged', 'booking', 'handover', 'blocked', { device: 'core' }),
-    item('seen-denied', 'booking', 'handover', 'blocked', { device: 'radio' }),
-    item('unknown', 'car-one', 'handover', 'delivered')
+    item('actual', 'terminal', 'car-one', 'dispatch', 'delivered'),
+    item('timeout', 'terminal', 'booking', 'handover', 'no-response'),
+    item('diverged', 'boundary', 'booking', 'handover', 'blocked', { device: 'core' }),
+    item('seen-denied', 'boundary', 'booking', 'handover', 'blocked', { device: 'radio', rule: 'blocked-portal' }),
+    item('forward-only', 'boundary', 'car-two', 'dispatch', 'forwarded', { device: 'radio', rule: 'vehicle-dispatch' }),
+    item('unknown', 'terminal', 'car-one', 'handover', 'delivered')
   ] };
   const inspected = compareObservations(net, promises, input);
   assert.deepEqual(inspected.results.map(entry => entry.status),
-    ['confirmed', 'inconclusive', 'drift', 'confirmed', 'outside_contract']);
+    ['confirmed', 'inconclusive', 'drift', 'confirmed', 'partial', 'outside_contract']);
   assert.deepEqual(inspected.missing.sort(), ['car-two/dispatch/tcp/443', 'dispatch/handover/tcp/443']);
   assert.equal(inspected.results[2].evidence[0].at, 'radio');
   assert.equal(inspected.results[3].evidence[0].contract, 'public-separated');
@@ -37,8 +38,14 @@ test('没有响应不是隔离证据，只有正确边界确证的阻断才与�
     error => error.code === 'observation_snapshot_mismatch');
   const outside = { ...input, until: '2026-12-03T00:30:00.000Z' };
   assert.throws(() => compareObservations(net, promises, outside), error => error.code === 'observation_outside_window');
-  const unsourced = { ...input, observations: [item('missing', 'booking', 'handover', 'blocked')] };
+  const unsourced = { ...input, observations: [item('missing', 'boundary', 'booking', 'handover', 'blocked')] };
   assert.throws(() => compareObservations(net, promises, unsourced), error => error.code === 'incomplete_observation');
+  const terminalDevice = { ...input, observations: [item('odd', 'terminal', 'booking', 'handover', 'delivered', { device: 'radio' })] };
+  assert.throws(() => compareObservations(net, promises, terminalDevice), error => error.code === 'incomplete_observation');
+  const terminalRule = { ...input, observations: [item('ruled', 'terminal', 'booking', 'handover', 'delivered', { rule: 'blocked-portal' })] };
+  assert.throws(() => compareObservations(net, promises, terminalRule), error => error.code === 'incomplete_observation');
+  const mismatched = { ...input, observations: [item('wrong', 'terminal', 'booking', 'handover', 'forwarded')] };
+  assert.throws(() => compareObservations(net, promises, mismatched), error => error.code === 'invalid_option');
 });
 
 test('声明清单的多端口展开报告漏覆盖及与隔离相冲突的用途', () => {
@@ -110,7 +117,7 @@ test('从已留存配置核验观察，无需信任提交人所选的当前配�
   const topology = topologyModel();
   const init = api.initialize({ topology, contracts: promises, operators });
   const observations = { snapshot: init.current, ...time, observations: [
-    item('contact', 'car-one', 'dispatch', 'delivered')
+    item('contact', 'terminal', 'car-one', 'dispatch', 'delivered')
   ] };
   const finds = api.compareEvidence(observations);
   assert.equal(finds.snapshot, init.current);

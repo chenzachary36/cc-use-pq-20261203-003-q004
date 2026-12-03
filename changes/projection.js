@@ -1,5 +1,5 @@
 import { digest } from '../policy/values.js';
-import { fetchPlan } from './store.js';
+import { fetchEvidence, fetchPlan } from './store.js';
 
 function sameOperator(state, actor, permission) {
   return state.operators.some(op => op.id === actor && op.role === permission);
@@ -10,6 +10,7 @@ export function checkProjections(db, events, state) {
   const issues = [];
   let active = null;
   let known = null;
+  let requirements = null;
   for (const row of events) {
     const event = row.entry;
     const invalid = code => issues.push({ sequence: row.sequence, code, plan: event.plan ?? null });
@@ -17,6 +18,24 @@ export function checkProjections(db, events, state) {
       known = event.fingerprint;
       if (state.identity !== digest({ current: known, promised: state.promised, operators: state.operators })) {
         invalid('operator_binding_changed');
+      }
+      continue;
+    }
+    if (event.kind === 'evidence-required') {
+      if (!sameOperator(state, event.actor, 'safety')) {
+        invalid('evidence_requirement_authorization');
+      }
+      requirements = event.digest;
+      continue;
+    }
+    if (event.kind === 'evidence-submitted') {
+      const stored = fetchEvidence(db, event.digest);
+      if (!sameOperator(state, event.actor, 'observer') || !stored || stored.actor !== event.actor
+          || stored.snapshot !== event.snapshot || stored.document.from !== event.from
+          || stored.document.until !== event.until
+          || stored.document.observations.length !== event.records
+          || digest(stored.document) !== event.digest) {
+        invalid('evidence_submission_integrity');
       }
       continue;
     }
@@ -68,6 +87,17 @@ export function checkProjections(db, events, state) {
       }
       continue;
     }
+    if (event.kind === 'evidence-held') {
+      if (active !== event.plan || !['approved', 'observing'].includes(plan.status)
+          || event.step !== plan.cursor + 1 || !sameOperator(state, event.actor, 'observer')
+          || event.actual !== event.expected) {
+        invalid('observation_authorization');
+      }
+      plan.observed.set(event.step, { actor: event.actor, expected: event.expected, hash: event.actual,
+        accepted: false, hold: 'evidence', contracts: event.contracts });
+      plan.status = 'evidence-hold';
+      continue;
+    }
     if (event.kind === 'reconciled') {
       if (active !== event.plan || plan.status !== 'halted' || event.fingerprint !== known
           || !sameOperator(state, event.actor, 'safety')) {
@@ -98,6 +128,9 @@ export function checkProjections(db, events, state) {
         break;
       }
     }
+  }
+  if (digest(state.requirements) !== (requirements ?? digest([]))) {
+    issues.push({ sequence: events.at(-1)?.sequence ?? 0, code: 'evidence_requirements_changed' });
   }
   return issues;
 }

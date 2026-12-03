@@ -2,12 +2,13 @@ import { contracts } from '../policy/contracts.js';
 import { normalizeTopology } from '../policy/topology.js';
 import { array, checkHash, date, description, digest, id, indexed, must, number, object, options, ordered } from '../policy/values.js';
 import { review } from '../verification/review.js';
-import { compareObservations } from '../verification/observations.js';
+import { compareObservations, observationSet } from '../verification/observations.js';
+import { blockers, evidenceRequirements, jointReview, submissionEffects } from '../verification/joint.js';
 import { verifyHistory } from './verification.js';
 import { restorationReport } from './recovery.js';
 import { append, ledger } from './history.js';
 import { applyStage, inspectPlan, normalizePlan } from './plan.js';
-import { database, fetchPlan, insertPlan, patchWorkspace, snapshot, updatePlan, workspace } from './store.js';
+import { database, evidenceSets, fetchEvidence, fetchPlan, insertEvidence, insertPlan, patchWorkspace, snapshot, updatePlan, workspace } from './store.js';
 
 function member(raw) {
   object(raw, ['id', 'role']);
@@ -52,6 +53,30 @@ export function openReview(file, clock = () => new Date().toISOString()) {
   function writeEvent(kind, detail) {
     return append(db, { kind, at: time(), ...detail });
   }
+  function jointStatus(instance, fingerprint) {
+    const net = loadSnapshot(db, fingerprint);
+    const findings = review(net, instance.promised).findings;
+    const sets = evidenceSets(db).map(row => ({
+      ...row.document, digest: row.digest, actor: row.actor, at: row.at
+    }));
+    return jointReview({ snapshot: fingerprint, promised: instance.promised,
+      requirements: instance.requirements, sets, findings });
+  }
+  function evidenceBlockers(instance, progress, afterHash) {
+    if (!instance.requirements.length) return [];
+    const snapshots = [...new Set([...progress.observations
+      .filter(item => item.accepted).map(item => item.expected), afterHash])];
+    const merged = new Map();
+    for (const fingerprint of snapshots) {
+      for (const item of blockers(jointStatus(instance, fingerprint))) {
+        const prior = merged.get(item.contract);
+        if (!prior || (prior.status !== 'conflict' && item.status === 'conflict')) {
+          merged.set(item.contract, item);
+        }
+      }
+    }
+    return [...merged.values()];
+  }
   return {
     initialize(raw) {
       object(raw, ['topology', 'contracts', 'operators']);
@@ -71,7 +96,7 @@ export function openReview(file, clock = () => new Date().toISOString()) {
           must(row.identity === identity, 'already_initialized', '该记录库已绑定其他基线');
           return { current: workspace(db).current, replayed: true };
         }
-        const state = { current, active: null, promised, operators };
+        const state = { current, active: null, promised, operators, requirements: [] };
         db.execute('INSERT INTO workspace VALUES (1,?,?)', identity, JSON.stringify(state));
         record(db, current, net);
         writeEvent('initialized', { fingerprint: current, obligations: digest(promised) });
@@ -144,9 +169,19 @@ export function openReview(file, clock = () => new Date().toISOString()) {
           'stage_integrity', '当前阶段的预计拓扑与审批证据不一致');
         const report = review(observed, instance.promised);
         const accepted = report.pass && hash === expected.after;
+        record(db, hash, observed);
+        const held = accepted ? evidenceBlockers(instance, progress, expected.after) : [];
+        if (held.length) {
+          const contracts = held.map(item => ({ contract: item.contract, status: item.status }));
+          progress.observations.push({ step, hash, actor, expected: expected.after, accepted: false,
+            hold: 'evidence', contracts, failures: [] });
+          progress.status = 'evidence-hold';
+          updatePlan(db, plan);
+          writeEvent('evidence-held', { plan: name, step, actor, expected: expected.after, actual: hash, contracts });
+          return publicPlan(plan);
+        }
         progress.observations.push({ step, hash, actor, expected: expected.after, accepted,
           failures: report.findings.filter(item => !item.pass) });
-        record(db, hash, observed);
         if (!accepted) {
           progress.status = 'halted';
         } else {
@@ -180,11 +215,56 @@ export function openReview(file, clock = () => new Date().toISOString()) {
         return publicPlan(plan);
       });
     },
+    requireEvidence(operator, raw) {
+      object(raw, ['requirements']);
+      return db.write(() => {
+        const instance = workspace(db);
+        const actor = role(instance, operator, 'safety');
+        const list = evidenceRequirements(raw.requirements, instance.promised);
+        if (digest(instance.requirements) === digest(list)) {
+          return { requirements: list, replayed: true };
+        }
+        patchWorkspace(db, instance, { requirements: list });
+        writeEvent('evidence-required', { actor, digest: digest(list), count: list.length });
+        return { requirements: list, replayed: false };
+      });
+    },
+    submitEvidence(operator, raw) {
+      const set = observationSet(raw);
+      return db.write(() => {
+        const instance = workspace(db);
+        const actor = role(instance, operator, 'observer');
+        loadSnapshot(db, set.snapshot);
+        const key = digest(set);
+        if (fetchEvidence(db, key)) {
+          return { digest: key, snapshot: set.snapshot, replayed: true, effects: [] };
+        }
+        must(evidenceSets(db).length < 500, 'evidence_capacity', '证据集合数量超过上限');
+        const before = jointStatus(instance, set.snapshot);
+        insertEvidence(db, { digest: key, snapshot: set.snapshot, actor, at: time(), document: set });
+        writeEvent('evidence-submitted', { actor, digest: key, snapshot: set.snapshot,
+          from: set.from, until: set.until, records: set.observations.length });
+        const after = jointStatus(instance, set.snapshot);
+        return { digest: key, snapshot: set.snapshot, replayed: false,
+          effects: submissionEffects(before, after, set) };
+      });
+    },
+    reviewEvidence(name) {
+      return db.read(() => {
+        const instance = workspace(db);
+        const key = name === undefined ? instance.current : checkHash(name);
+        return jointStatus(instance, key);
+      });
+    },
     status(name) {
       return db.read(() => {
         const instance = workspace(db);
+        const joint = instance.requirements.length ? jointStatus(instance, instance.current) : null;
         return { current: instance.current, active: instance.active,
-          plan: name === undefined ? null : publicPlan(needPlan(db, name)) };
+          plan: name === undefined ? null : publicPlan(needPlan(db, name)),
+          evidence: joint === null ? null : { snapshot: joint.snapshot, passed: joint.passed,
+            contracts: joint.contracts.map(item => ({ contract: item.contract, kind: item.kind,
+              status: item.status, missing: item.missing })) } };
       });
     },
     inspect(name) {

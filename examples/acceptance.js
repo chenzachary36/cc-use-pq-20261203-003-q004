@@ -41,8 +41,49 @@ try {
   const verified = command('verify', db);
   assert.equal(verified.passed, true);
   assert.equal(verified.through, 5);
+  const period = { from: '2026-12-03T00:00:00.000Z', until: '2026-12-03T02:00:00.000Z' };
+  const requirements = local('requirements.json', { requirements: [
+    { contract: 'dispatch-to-clinic', sources: ['boundary', 'terminal'], ...period },
+    { contract: 'public-separated', sources: ['boundary', 'terminal'], ...period },
+    { contract: 'vehicle-to-dispatch', sources: ['boundary', 'terminal'], ...period }
+  ] });
+  command('require-evidence', db, 'security-reviewer', requirements);
+  const observedAt = '2026-12-03T00:30:00.000Z';
+  const boundaryEvidence = local('boundary-evidence.json', { snapshot: current.current, ...period, observations: [
+    { id: 'edge-car-one', source: 'boundary', from: 'car-one', to: 'dispatch', protocol: 'tcp', port: 443,
+      signal: 'forwarded', device: 'radio', rule: 'vehicle-dispatch-renamed', observedAt },
+    { id: 'edge-car-two', source: 'boundary', from: 'car-two', to: 'dispatch', protocol: 'tcp', port: 443,
+      signal: 'forwarded', device: 'radio', rule: 'vehicle-dispatch-renamed', observedAt },
+    { id: 'edge-dispatch', source: 'boundary', from: 'dispatch', to: 'handover', protocol: 'tcp', port: 443,
+      signal: 'forwarded', device: 'core', rule: 'clinical-notice', observedAt },
+    { id: 'edge-booking', source: 'boundary', from: 'booking', to: 'handover', protocol: 'tcp', port: 443,
+      signal: 'blocked', device: 'radio', rule: 'blocked-portal', observedAt }
+  ] });
+  const submitted = command('submit-evidence', db, 'field-observer', boundaryEvidence);
+  assert.equal(submitted.effects.find(item => item.contract === 'public-separated').after, 'confirmed');
+  const halfway = command('joint-review', db);
+  assert.equal(halfway.contracts.find(item => item.contract === 'vehicle-to-dispatch').status, 'pending');
+  const terminalEvidence = local('terminal-evidence.json', { snapshot: current.current, ...period, observations: [
+    { id: 'end-car-one', source: 'terminal', from: 'car-one', to: 'dispatch', protocol: 'tcp', port: 443,
+      signal: 'delivered', observedAt },
+    { id: 'end-car-two', source: 'terminal', from: 'car-two', to: 'dispatch', protocol: 'tcp', port: 443,
+      signal: 'delivered', observedAt },
+    { id: 'end-dispatch', source: 'terminal', from: 'dispatch', to: 'handover', protocol: 'tcp', port: 443,
+      signal: 'delivered', observedAt },
+    { id: 'end-booking', source: 'terminal', from: 'booking', to: 'handover', protocol: 'tcp', port: 443,
+      signal: 'no-response', observedAt }
+  ] });
+  const filled = command('submit-evidence', db, 'field-observer', terminalEvidence);
+  assert.ok(filled.effects.find(item => item.contract === 'vehicle-to-dispatch')
+    .filled.some(item => item.condition === 'terminal-delivered'));
+  const joint = command('joint-review', db);
+  assert.equal(joint.passed, true);
+  assert.ok(joint.contracts.every(item => item.status === 'confirmed'));
+  const audited = command('verify', db);
+  assert.equal(audited.passed, true);
   console.log(JSON.stringify({ approved: current.plan.id, stages: current.plan.cursor,
-    protectedFlows: inspected.report.counts.checked, ledgerEvents: verified.through }, null, 2));
+    protectedFlows: inspected.report.counts.checked, ledgerEvents: verified.through,
+    evidenceContracts: joint.contracts.length }, null, 2));
 } finally {
   rmSync(folder, { recursive: true, force: true });
 }

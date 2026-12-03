@@ -17,6 +17,9 @@ const help = {
     'observe 记录库 观察员 方案编号 现场观察',
     'reconcile 记录库 安全审核员 方案编号 恢复观察',
     'restore-report 记录库 方案编号',
+    'require-evidence 记录库 安全审核员 证据要求',
+    'submit-evidence 记录库 观察员 观察清单',
+    'joint-review 记录库 [快照指纹]',
     'status 记录库 [方案编号]',
     'inspect 记录库 [快照指纹]',
     'evidence 记录库 观察清单',
@@ -64,6 +67,15 @@ async function handle(api, action, args) {
     case 'restore-report':
       arity(args, 1);
       return api.previewRestoration(one);
+    case 'require-evidence':
+      arity(args, 2);
+      return api.requireEvidence(one, await input(two));
+    case 'submit-evidence':
+      arity(args, 2);
+      return api.submitEvidence(one, await input(two));
+    case 'joint-review':
+      arity(args, 0, 1);
+      return api.reviewEvidence(one);
     case 'status':
       arity(args, 0, 1);
       return api.status(one);
